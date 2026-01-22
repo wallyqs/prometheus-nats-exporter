@@ -15,6 +15,8 @@ package collector
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -197,4 +199,119 @@ func TestAllEndpionts(t *testing.T) {
 		"gnatsd_connz_total_connections": 1,
 	}
 	verifyCollector(url, "connz", cases, t)
+}
+
+func TestRoutezRouteMetrics(t *testing.T) {
+	// Create a mock server that returns routez data with routes
+	routezResponse := `{
+		"server_id": "test-server",
+		"now": "2024-01-01T00:00:00Z",
+		"num_routes": 2,
+		"routes": [
+			{
+				"rid": 1,
+				"remote_id": "remote-server-1",
+				"did_solicit": true,
+				"ip": "127.0.0.1",
+				"port": 6222,
+				"pending_size": 0,
+				"in_msgs": 100,
+				"out_msgs": 200,
+				"in_bytes": 1000,
+				"out_bytes": 2000,
+				"subscriptions": 10
+			},
+			{
+				"rid": 2,
+				"remote_id": "remote-server-2",
+				"did_solicit": false,
+				"ip": "127.0.0.2",
+				"port": 6223,
+				"pending_size": 5,
+				"in_msgs": 50,
+				"out_msgs": 75,
+				"in_bytes": 500,
+				"out_bytes": 750,
+				"subscriptions": 5
+			}
+		]
+	}`
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(routezResponse))
+	}))
+	defer ts.Close()
+
+	// Create a collector for the mock server
+	servers := make([]*CollectedServer, 1)
+	// Remove /routez suffix since NewCollector will add it
+	baseURL := strings.TrimSuffix(ts.URL, "/routez")
+	servers[0] = &CollectedServer{
+		ID:  "test-server",
+		URL: baseURL,
+	}
+	coll := NewCollector("routez", servers)
+
+	// Collect metrics
+	c := make(chan prometheus.Metric, 100)
+	go coll.Collect(c)
+
+	// Expected metrics for route 1 and route 2
+	expectedMetrics := map[string]map[string]float64{
+		"gnatsd_routez_route_in_msgs":      {"1": 100, "2": 50},
+		"gnatsd_routez_route_out_msgs":     {"1": 200, "2": 75},
+		"gnatsd_routez_route_in_bytes":     {"1": 1000, "2": 500},
+		"gnatsd_routez_route_out_bytes":    {"1": 2000, "2": 750},
+		"gnatsd_routez_route_pending_size": {"1": 0, "2": 5},
+		"gnatsd_routez_route_subscriptions": {"1": 10, "2": 5},
+	}
+
+	foundMetrics := make(map[string]map[string]float64)
+
+	for {
+		select {
+		case metric := <-c:
+			pb := &dto.Metric{}
+			if err := metric.Write(pb); err != nil {
+				t.Fatalf("Unable to write metric: %v", err)
+			}
+
+			name := parseDesc(metric.Desc().String())
+			gauge := pb.GetGauge()
+			val := gauge.GetValue()
+
+			// Extract route_id label from the metric
+			routeID := ""
+			for _, label := range pb.GetLabel() {
+				if label.GetName() == "route_id" {
+					routeID = label.GetValue()
+					break
+				}
+			}
+
+			// Only track route metrics (not num_routes)
+			if strings.HasPrefix(name, "gnatsd_routez_route_") && routeID != "" {
+				if foundMetrics[name] == nil {
+					foundMetrics[name] = make(map[string]float64)
+				}
+				foundMetrics[name][routeID] = val
+			}
+		case <-time.After(100 * time.Millisecond):
+			// Verify all expected metrics were found
+			for metricName, routeValues := range expectedMetrics {
+				for routeID, expectedVal := range routeValues {
+					if foundMetrics[metricName] == nil {
+						t.Errorf("Metric %s not found", metricName)
+						continue
+					}
+					if foundMetrics[metricName][routeID] != expectedVal {
+						t.Errorf("Expected %s[route_id=%s]=%v, got %v",
+							metricName, routeID, expectedVal, foundMetrics[metricName][routeID])
+					}
+				}
+			}
+			return
+		}
+	}
 }

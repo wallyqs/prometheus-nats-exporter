@@ -15,6 +15,7 @@ package collector
 
 import (
 	"encoding/json"
+	"fmt"
 	"io/ioutil"
 	"net/http"
 	"strings"
@@ -40,6 +41,9 @@ type NATSCollector struct {
 	httpClient *http.Client
 	endpoint   string
 	servers    []*CollectedServer
+
+	// Route metrics for routez endpoint (keyed by metric name like "in_msgs")
+	RouteStats map[string]*prometheus.GaugeVec
 }
 
 // newPrometheusGaugeVec creates a custom GaugeVec
@@ -59,6 +63,24 @@ func newPrometheusGaugeVec(subsystem string, name string, help string) (metric *
 	metric = prometheus.NewGaugeVec(opts, []string{"server_id"})
 
 	Tracef("Created metric: %s, %s, %s, %s", namespace, subsystem, name, help)
+	return metric
+}
+
+// newPrometheusRouteGaugeVec creates a GaugeVec for per-route metrics
+// with additional labels for route identification
+func newPrometheusRouteGaugeVec(name string, help string) *prometheus.GaugeVec {
+	if help == "" {
+		help = name
+	}
+	opts := prometheus.GaugeOpts{
+		Namespace: namespace,
+		Subsystem: "routez",
+		Name:      "route_" + name,
+		Help:      help,
+	}
+	metric := prometheus.NewGaugeVec(opts, []string{"server_id", "route_id", "remote_id"})
+
+	Tracef("Created route metric: %s, routez, route_%s, %s", namespace, name, help)
 	return metric
 }
 
@@ -105,6 +127,11 @@ func (nc *NATSCollector) Describe(ch chan<- *prometheus.Desc) {
 		default:
 			Tracef("Describe: Unknown metric type: %v", k)
 		}
+	}
+
+	// Describe route metrics for routez endpoint
+	for _, m := range nc.RouteStats {
+		m.Describe(ch)
 	}
 }
 
@@ -164,13 +191,67 @@ func (nc *NATSCollector) Collect(ch chan<- prometheus.Metric) {
 		for key, stat := range nc.Stats {
 			nc.collectStatsFromRequests(key, stat, resps, ch)
 		}
+
+		// Collect per-route metrics for routez endpoint
+		if nc.endpoint == "routez" {
+			nc.collectRouteStats(resps, ch)
+		}
 	}
 }
+
+// collectRouteStats collects per-route metrics from routez responses
+func (nc *NATSCollector) collectRouteStats(resps map[string]map[string]interface{}, ch chan<- prometheus.Metric) {
+	// Reset all route metrics to handle routes that have been removed
+	for _, m := range nc.RouteStats {
+		m.Reset()
+	}
+
+	for serverID, response := range resps {
+		routes, ok := response["routes"].([]interface{})
+		if !ok {
+			continue
+		}
+
+		for _, r := range routes {
+			route, ok := r.(map[string]interface{})
+			if !ok {
+				continue
+			}
+
+			// Extract route identification
+			rid := ""
+			if v, ok := route["rid"].(float64); ok {
+				rid = fmt.Sprintf("%.0f", v)
+			}
+
+			remoteID := ""
+			if v, ok := route["remote_id"].(string); ok {
+				remoteID = v
+			}
+
+			// Collect each metric for this route
+			for _, metricName := range routeMetricNames {
+				if gauge, ok := nc.RouteStats[metricName]; ok {
+					if v, ok := route[metricName].(float64); ok {
+						gauge.WithLabelValues(serverID, rid, remoteID).Set(v)
+					}
+				}
+			}
+		}
+	}
+
+	// Collect all route metrics
+	for _, m := range nc.RouteStats {
+		m.Collect(ch)
+	}
+}
+
+// routeMetricNames defines the metrics to extract from each route in routez
+var routeMetricNames = []string{"in_msgs", "out_msgs", "in_bytes", "out_bytes", "pending_size", "subscriptions"}
 
 // loadMetricConfigFromResponse builds the configuration
 // For each NATS Metrics endpoint (/*z) get the first URL
 // to determine the list of possible metrics.
-// TODO: flatten embedded maps.
 func (nc *NATSCollector) initMetricsFromServers() {
 	var response map[string]interface{}
 	var err error
@@ -209,6 +290,14 @@ func (nc *NATSCollector) initMetricsFromServers() {
 				// not one of the types currently handled
 				Tracef("Unknown type:  %v, %v", k, v)
 			}
+		}
+	}
+
+	// Initialize per-route metrics for routez endpoint
+	if nc.endpoint == "routez" {
+		nc.RouteStats = make(map[string]*prometheus.GaugeVec)
+		for _, metricName := range routeMetricNames {
+			nc.RouteStats[metricName] = newPrometheusRouteGaugeVec(metricName, "")
 		}
 	}
 }
